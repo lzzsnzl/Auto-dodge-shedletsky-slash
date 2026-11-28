@@ -1,0 +1,369 @@
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.__AERO_SHED_DODGE_UNLOAD) == "function" then pcall(env.__AERO_SHED_DODGE_UNLOAD) end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local TweenService = game:GetService("TweenService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then return end
+
+local TRIGGER_DIST = 13.0
+local SAFE_DIST = 14.0
+local DODGE_DURATION = 0.42
+local PER_SHED_COOLDOWN = 1.65
+local ALERT_DURATION = 2.0
+
+local slashAnimIds = { ["116618003477002"] = true }
+local dodgedAt = setmetatable({}, { __mode = "k" })
+
+local function collectAnimIds(val)
+	if type(val) == "string" or type(val) == "number" then
+		local id = tostring(val):match("%d+")
+		if id then slashAnimIds[id] = true end
+	elseif type(val) == "table" then
+		for _, v in pairs(val) do collectAnimIds(v) end
+	end
+end
+
+local function loadAllShedletskySkins()
+	local assets = ReplicatedStorage:FindFirstChild("Assets")
+	if not assets then return end
+
+	local base = assets:FindFirstChild("Survivors") and assets.Survivors:FindFirstChild("Shedletsky")
+	if base and base:FindFirstChild("Config") then
+		local ok, cfg = pcall(require, base.Config)
+		if ok and type(cfg) == "table" and cfg.Animations then
+			collectAnimIds(cfg.Animations.Slash)
+		end
+	end
+
+	local skins = assets:FindFirstChild("Skins")
+	skins = skins and skins:FindFirstChild("Survivors")
+	skins = skins and skins:FindFirstChild("Shedletsky")
+	if skins then
+		for _, skinFolder in ipairs(skins:GetChildren()) do
+			local cfgMod = skinFolder:FindFirstChild("Config")
+			if cfgMod then
+				local ok, cfg = pcall(require, cfgMod)
+				if ok and type(cfg) == "table" and cfg.Animations then
+					collectAnimIds(cfg.Animations.Slash)
+				end
+			end
+		end
+	end
+end
+loadAllShedletskySkins()
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.RespectCanCollide = true
+rayParams.IgnoreWater = true
+
+local function getKillerContext()
+	local char = LocalPlayer.Character
+	if not char then return nil end
+
+	local pf = Workspace:FindFirstChild("Players")
+	local kf = pf and pf:FindFirstChild("Killers")
+	local sf = pf and pf:FindFirstChild("Survivors")
+	if not kf or not sf or char.Parent ~= kf then return nil end
+
+	local mf = Workspace:FindFirstChild("Map")
+	local ingame = mf and mf:FindFirstChild("Ingame")
+	if not (ingame and ingame:FindFirstChild("Map")) then return nil end
+
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local root = char:FindFirstChild("HumanoidRootPart")
+	if not hum or hum.Health <= 0 or not root then return nil end
+
+	return char, root, hum, sf, pf
+end
+
+local function isShedletsky(model)
+	if not model:IsA("Model") then return false end
+	if model.Name == "Shedletsky" then return true end
+	local attr = model:GetAttribute("CharacterName") or model:GetAttribute("ActorDisplayName")
+	return type(attr) == "string" and attr:lower() == "shedletsky"
+end
+
+local function isSlashing(model)
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	local animator = hum and hum:FindFirstChildOfClass("Animator")
+	if animator then
+		for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+			if track.IsPlaying and track.WeightTarget > 0 and track.TimePosition < 0.55 then
+				local anim = track.Animation
+				local id = anim and tostring(anim.AnimationId):match("%d+")
+				if id and slashAnimIds[id] then return true end
+				local aName = anim and tostring(anim.Name):lower() or ""
+				if aName:find("slash", 1, true) then return true end
+			end
+		end
+	end
+
+	local sword = model:FindFirstChild("Sword")
+	if sword and sword:IsA("BasePart") and sword.Transparency < 0.35 then
+		return true
+	end
+	return false
+end
+
+local function pickDodgeDir(myPos, shedRoot, playersFolder)
+	rayParams.FilterDescendantsInstances = { playersFolder }
+	local away = Vector3.new(myPos.X - shedRoot.Position.X, 0, myPos.Z - shedRoot.Position.Z)
+	if away.Magnitude < 0.05 then
+		away = -shedRoot.CFrame.LookVector * Vector3.new(1, 0, 1)
+	end
+	away = away.Magnitude > 0.05 and away.Unit or Vector3.new(0, 0, 1)
+
+	local right = Vector3.new(-away.Z, 0, away.X)
+	local candidates = { away, right, -right }
+	local bestDir, bestDist = away, -1
+
+	for _, dir in ipairs(candidates) do
+		local hit = Workspace:Raycast(myPos + Vector3.new(0, 1.5, 0), dir * 8, rayParams)
+		if not hit then return dir end
+		if hit.Distance > bestDist then
+			bestDist, bestDir = hit.Distance, dir
+		end
+	end
+	return bestDir
+end
+
+local guiParent = (typeof(gethui) == "function" and gethui()) or CoreGui
+local oldGui = guiParent:FindFirstChild("AeroShedDodgeUI")
+if oldGui then oldGui:Destroy() end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "AeroShedDodgeUI"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.DisplayOrder = 50
+screenGui.Parent = guiParent
+
+-- Alerta vermelho discreto no topo (2s, não bloqueia visão nem toque)
+local alertFrame = Instance.new("Frame")
+alertFrame.Name = "SlashAlert"
+alertFrame.Size = UDim2.fromOffset(172, 26)
+alertFrame.Position = UDim2.new(0.5, -86, 0.085, 0)
+alertFrame.BackgroundColor3 = Color3.fromRGB(165, 18, 24)
+alertFrame.BackgroundTransparency = 1
+alertFrame.BorderSizePixel = 0
+alertFrame.Visible = false
+alertFrame.Active = false
+alertFrame.Parent = screenGui
+
+Instance.new("UICorner", alertFrame).CornerRadius = UDim.new(0, 6)
+local alertStroke = Instance.new("UIStroke", alertFrame)
+alertStroke.Color = Color3.fromRGB(255, 70, 70)
+alertStroke.Thickness = 1
+alertStroke.Transparency = 1
+
+local alertLabel = Instance.new("TextLabel")
+alertLabel.Size = UDim2.fromScale(1, 1)
+alertLabel.BackgroundTransparency = 1
+alertLabel.Font = Enum.Font.GothamBold
+alertLabel.TextSize = 12
+alertLabel.TextColor3 = Color3.fromRGB(255, 235, 235)
+alertLabel.TextTransparency = 1
+alertLabel.Text = "SHEDLETSKY SLASH"
+alertLabel.Parent = alertFrame
+
+local alertToken = 0
+local function triggerRedAlert(shedName)
+	alertToken += 1
+	local myToken = alertToken
+	alertLabel.Text = (shedName and shedName ~= "Shedletsky") and ("SLASH (" .. shedName .. ")") or "SHEDLETSKY SLASH"
+	alertFrame.Visible = true
+	alertFrame.BackgroundTransparency = 0.25
+	alertStroke.Transparency = 0.2
+	alertLabel.TextTransparency = 0
+
+	task.delay(ALERT_DURATION, function()
+		if alertToken ~= myToken or not alertFrame.Parent then return end
+		local t1 = TweenService:Create(alertFrame, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 1 })
+		local t2 = TweenService:Create(alertStroke, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Transparency = 1 })
+		local t3 = TweenService:Create(alertLabel, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { TextTransparency = 1 })
+		t1:Play()
+		t2:Play()
+		t3:Play()
+		t3.Completed:Once(function()
+			if alertToken == myToken and alertFrame.Parent then
+				alertFrame.Visible = false
+			end
+		end)
+	end)
+end
+
+-- Toggle compacto com clique/arraste inteligente
+local Enabled = false
+local dodgeUntil = 0
+local dodgeTarget = nil
+local dodgeDir = nil
+local dodgeHum = nil
+local savedPos = typeof(env.__SHED_DODGE_BTN_POS) == "UDim2" and env.__SHED_DODGE_BTN_POS or UDim2.new(0.5, -48, 0.22, 0)
+
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Size = UDim2.fromOffset(96, 30)
+toggleBtn.Position = savedPos
+toggleBtn.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
+toggleBtn.BackgroundTransparency = 0.25
+toggleBtn.BorderSizePixel = 0
+toggleBtn.AutoButtonColor = false
+toggleBtn.Font = Enum.Font.GothamBlack
+toggleBtn.TextSize = 13
+toggleBtn.Visible = false
+toggleBtn.Parent = screenGui
+
+Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 7)
+local stroke = Instance.new("UIStroke", toggleBtn)
+stroke.Color = Color3.fromRGB(45, 45, 55)
+stroke.Thickness = 1
+stroke.Transparency = 0.4
+
+local function refreshVisual()
+	toggleBtn.Text = Enabled and "DODGE: ON" or "DODGE: OFF"
+	toggleBtn.TextColor3 = Enabled and Color3.fromRGB(70, 255, 110) or Color3.fromRGB(255, 85, 85)
+end
+refreshVisual()
+
+local function clearDodgeMove()
+	dodgeUntil, dodgeTarget, dodgeDir = 0, nil, nil
+	if dodgeHum and dodgeHum.Parent then
+		pcall(function()
+			dodgeHum:Move(Vector3.zero, false)
+		end)
+	end
+	dodgeHum = nil
+end
+
+local activeInput, stateConn, startInputPos, startBtnPos, dragging = nil, nil, nil, nil, false
+
+local function endActiveInput(fireClick)
+	if not activeInput then return end
+	local wasDrag = dragging
+	if stateConn then
+		pcall(function() stateConn:Disconnect() end)
+		stateConn = nil
+	end
+	activeInput, dragging = nil, false
+	if fireClick and not wasDrag then
+		Enabled = not Enabled
+		if not Enabled then
+			clearDodgeMove()
+		end
+		refreshVisual()
+	end
+end
+
+local c1 = toggleBtn.InputBegan:Connect(function(input)
+	if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+	if activeInput then
+		local st = activeInput.UserInputState
+		if st ~= Enum.UserInputState.Begin and st ~= Enum.UserInputState.Change then
+			endActiveInput(false)
+		else
+			return
+		end
+	end
+	activeInput = input
+	startInputPos = input.Position
+	startBtnPos = Vector2.new(toggleBtn.AbsolutePosition.X, toggleBtn.AbsolutePosition.Y)
+	dragging = false
+	stateConn = input.Changed:Connect(function()
+		if input ~= activeInput then return end
+		local st = input.UserInputState
+		if st == Enum.UserInputState.End then
+			endActiveInput(true)
+		elseif st == Enum.UserInputState.Cancel then
+			endActiveInput(false)
+		end
+	end)
+end)
+
+local c2 = UserInputService.InputChanged:Connect(function(input)
+	if not activeInput then return end
+	local isTouch = input == activeInput
+	local isMouse = activeInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement
+	if not (isTouch or isMouse) then return end
+
+	local dx, dy = input.Position.X - startInputPos.X, input.Position.Y - startInputPos.Y
+	if not dragging and (dx * dx + dy * dy) >= 144 then dragging = true end
+	if dragging then
+		local cam = Workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+		savedPos = UDim2.fromOffset(
+			math.clamp(startBtnPos.X + dx, 4, vp.X - toggleBtn.AbsoluteSize.X - 4),
+			math.clamp(startBtnPos.Y + dy, 4, vp.Y - toggleBtn.AbsoluteSize.Y - 4)
+		)
+		env.__SHED_DODGE_BTN_POS = savedPos
+		toggleBtn.Position = savedPos
+	end
+end)
+
+local c3 = UserInputService.InputEnded:Connect(function(input)
+	if input == activeInput then endActiveInput(true) end
+end)
+
+-- Assume o controle do analógico após o input do frame sem travar o movimento após terminar
+local RENDER_STEP_NAME = "__AERO_SHED_ANALOG_DODGE"
+pcall(function() RunService:UnbindFromRenderStep(RENDER_STEP_NAME) end)
+
+RunService:BindToRenderStep(RENDER_STEP_NAME, Enum.RenderPriority.Input.Value + 1, function()
+	local char, root, hum, survivors, playersFolder = getKillerContext()
+	local active = char ~= nil
+	if toggleBtn.Visible ~= active then toggleBtn.Visible = active end
+	if not active or not Enabled then
+		if dodgeUntil > 0 then clearDodgeMove() end
+		return
+	end
+
+	local now = os.clock()
+	local myPos = root.Position
+
+	if now < dodgeUntil and dodgeTarget and dodgeTarget.Parent and dodgeDir then
+		local tRoot = dodgeTarget:FindFirstChild("HumanoidRootPart")
+		if tRoot and (myPos - tRoot.Position).Magnitude < SAFE_DIST then
+			dodgeHum = hum
+			hum:Move(dodgeDir, false)
+			return
+		else
+			clearDodgeMove()
+		end
+	elseif dodgeUntil > 0 then
+		clearDodgeMove()
+	end
+
+	for _, model in ipairs(survivors:GetChildren()) do
+		if isShedletsky(model) and (now - (dodgedAt[model] or 0)) >= PER_SHED_COOLDOWN then
+			local sRoot = model:FindFirstChild("HumanoidRootPart")
+			if sRoot and (myPos - sRoot.Position).Magnitude <= TRIGGER_DIST and isSlashing(model) then
+				dodgedAt[model] = now
+				dodgeTarget = model
+				dodgeHum = hum
+				dodgeDir = pickDodgeDir(myPos, sRoot, playersFolder)
+				dodgeUntil = now + DODGE_DURATION
+				hum:Move(dodgeDir, false)
+				triggerRedAlert(model.Name)
+				break
+			end
+		end
+	end
+end)
+
+env.__AERO_SHED_DODGE_UNLOAD = function()
+	Enabled = false
+	alertToken += 1
+	pcall(function() RunService:UnbindFromRenderStep(RENDER_STEP_NAME) end)
+	clearDodgeMove()
+	endActiveInput(false)
+	c1:Disconnect()
+	c2:Disconnect()
+	c3:Disconnect()
+	screenGui:Destroy()
+end
